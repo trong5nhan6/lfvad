@@ -1,0 +1,69 @@
+# lfvad — Does Latent Forecasting Transfer?
+
+Code for the AMI 2027 submission
+*"Does Latent Forecasting Transfer? Cross-Scene Generalization of Feature-Space Prediction for Video Anomaly Detection"*.
+
+The study asks whether a JEPA-style forecaster loses less accuracy on unseen cameras and scenes than pixel-space
+predictors. The forecaster predicts the **frozen DINOv2 patch features** of the next frame, and its prediction error is the anomaly score.
+
+| Method | What it is |
+|---|---|
+| `latent` (ours) | A small Transformer (~3M params) predicts the 8×8 DINOv2 patch grid of frame *t* from frames *t−4s … t−s*. Score = per-patch feature error (max over patches). |
+| `knn` | Non-predictive control: cosine distance of each patch to a bank of normal patches. |
+| `unet` | Pixel future-frame prediction (Liu et al. CVPR'18 style, intensity + gradient loss, no flow/GAN). Score = −PSNR. |
+| `ae` | Convolutional auto-encoder reconstructing the frame. Score = −PSNR. |
+
+The protocols are in-domain, **cross-dataset** (3×3 matrix), **ShanghaiTech leave-one-scene-out**, low-data (10/25/50 % of normal videos),
+and ablations (context length, predictor size, spatial grid, backbone, score aggregation, post-processing), plus efficiency (params, FLOPs, FPS).
+
+## Layout
+
+```
+lfvad/prepare.py     raw datasets (several common layouts) -> canonical layout + frame labels
+lfvad/extract.py     frozen backbone features  [T, 64, D] float16 per video
+lfvad/latent.py      latent forecaster          lfvad/knn.py    kNN baseline
+lfvad/pixel.py       U-Net / AE baselines + 128x128 pixel cache
+lfvad/runner.py      experiment suites (sharded over GPUs, resumable)
+lfvad/metrics.py     frame-level micro/macro AUC, per-scene AUC
+lfvad/report.py      LaTeX + Markdown tables, figures      lfvad/viz.py  qualitative heat-maps
+lfvad/efficiency.py  params / FLOPs / FPS
+notebooks/01_latent_knn.ipynb                    Kaggle notebook 1 (GPU T4 x2)
+notebooks/02_pixel_baselines_and_report.ipynb    Kaggle notebook 2 (GPU T4 x2) + final merged report
+tests/smoke_test.py  end-to-end CPU test on synthetic data
+```
+
+## Data
+
+You need three datasets, each with frame-level test labels:
+
+| Dataset | Source |
+|---|---|
+| UCSD Ped2, CUHK Avenue, ShanghaiTech | Liu et al. (CVPR'18) bundle `ped2.tar.gz`, `avenue.tar.gz`, `shanghaitech.tar.gz`, linked from <https://github.com/StevenLiuWen/ano_pred_cvpr2018> (OneDrive / BaiduYun) |
+| CUHK Avenue (official) | <https://www.cse.cuhk.edu.hk/leojia/projects/detectabnormal/dataset.html> (`Avenue_Dataset.zip` + `ground_truth_demo.zip`) |
+| ShanghaiTech (official) | <https://svip-lab.github.io/dataset/campus_dataset.html> |
+| UCSD Ped2 (Google Drive mirror) | linked from <https://github.com/SkiddieAhn/Code-Future-Frame-Prediction> |
+
+`python -m lfvad.prepare --raw RAW --inspect` shows what was found. The converter auto-detects:
+
+* frames in `<ds>/training/frames/<vid>/*.jpg` or `<ds>/training/<vid>/*.jpg`, or videos (`*.avi`) in `training/videos/` or `training_videos/`;
+* labels from `test_frame_mask/<vid>.npy`, a `*.mat` file with key `gt` (`ped2.mat`, `avenue.mat`), `frame_labels_<ds>.npy`,
+  or Avenue's official `testing_label_mask/<n>_label.mat`.
+
+ShanghaiTech training frames are subsampled ×2 (`--stc_train_stride 2`). Test frames are always kept at full rate.
+
+## Running on Kaggle
+
+1. Push this repo to GitHub (public, or use a token in `GIT_URL`).
+2. Upload the archives to Google Drive and share them as *Anyone with the link*. Put the file IDs in the CONFIG cell (`DRIVE_FILES`).
+   You can also upload them as a private Kaggle Dataset, attach it, and set `DATA_SOURCE = "kaggle"`. This is more reliable for multi-GB files.
+3. Notebook 1: GPU T4 x2, Internet on, **Save & Run All**, about 6–9 h.
+4. Notebook 2: attach Notebook 1's output as input and set `NB1_OUTPUT`. Run all, about 3–5 h. The final tables and figures are written to `/kaggle/working/paper/`.
+
+Both notebooks are resumable: finished jobs are skipped. To continue after a timeout, attach the previous output and set `RESUME_FROM`.
+Set `SMOKE = True` first to check the pipeline in about 10 minutes.
+
+## Local test
+
+```
+python tests/smoke_test.py /tmp/lfvad_smoke     # synthetic data, random-weight backbone, CPU
+```
