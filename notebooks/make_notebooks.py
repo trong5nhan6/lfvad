@@ -25,7 +25,7 @@ GIT_BRANCH = "main"
 #   "drive"  : raw archives on Google Drive (gdown), converted in the notebook
 #   "kaggle" : raw archives attached as Kaggle datasets, converted in the notebook
 DATA_SOURCE = "prepared"
-PREPARED_DIR = ""         # "" = auto-detect the folder holding ped2/meta.json under /kaggle/input
+PREPARED_DIR = ""         # "" = auto-detect (e.g. /kaggle/input/datasets/<user>/<dataset>/lfvad_data); a wrong path falls back to auto
 
 # Google Drive: share each archive as "Anyone with the link" and paste the FILE ID
 # (the part between /d/ and /view in the share link). zip, tar, tar.gz, tgz are supported.
@@ -74,19 +74,43 @@ DATASETS = ["ped2"] if SMOKE else ["ped2", "avenue", "stc"]
 RAW = f"{WORK}/raw"
 os.makedirs(RAW, exist_ok=True)
 
-def find_prepared(root="/kaggle/input", max_depth=6):
-    """Folder containing <ds>/meta.json for every dataset in DATASETS (read-only Kaggle input is fine)."""
-    for cur, dirs, files in os.walk(root, followlinks=True):
-        if cur[len(root):].count(os.sep) >= max_depth:
-            dirs[:] = []
-        if all(os.path.exists(os.path.join(cur, d, "meta.json")) for d in DATASETS):
-            return cur
+_HEAVY = {"train", "test", "labels", "frames", "scores", "ckpt", "results", "logs", "feat", "cache", "figs", "repo"}
+
+def is_prepared(d):
+    return bool(d) and all(os.path.exists(os.path.join(d, ds, "meta.json")) for ds in DATASETS)
+
+def find_prepared(roots=("/kaggle/input", f"{WORK}/prepared"), max_depth=8):
+    """Folder that directly holds <ds>/meta.json for every dataset in DATASETS (read-only input is fine)."""
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for cur, dirs, files in os.walk(root, followlinks=True):
+            if is_prepared(cur):
+                return cur
+            depth = cur[len(root):].count(os.sep)
+            dirs[:] = [] if depth >= max_depth else sorted(d for d in dirs if d not in _HEAVY)
     return None
 
+def show_tree(root="/kaggle/input", max_depth=4):
+    for cur, dirs, files in os.walk(root, followlinks=True):
+        depth = cur[len(root):].count(os.sep)
+        print("  " * depth + os.path.basename(cur) + "/", f"({len(dirs)} dirs, {len(files)} files)", sorted(files)[:3])
+        dirs[:] = [] if depth >= max_depth or len(dirs) > 50 else sorted(dirs)
+
 if DATA_SOURCE == "prepared":
-    DATA = PREPARED_DIR or find_prepared()
-    assert DATA, ("prepared data not found under /kaggle/input: attach the dataset made from lfvad_data.zip "
-                  "(Add Input -> Datasets) or set PREPARED_DIR")
+    DATA = PREPARED_DIR if is_prepared(PREPARED_DIR) else None
+    if PREPARED_DIR and not DATA:
+        print(f"PREPARED_DIR={PREPARED_DIR!r} does not hold {DATASETS} -> auto-detecting")
+    DATA = DATA or find_prepared()
+    if not DATA:   # dataset uploaded but not unpacked by Kaggle: unzip the archive to /tmp
+        zips = [z for z in glob.glob("/kaggle/input/**/*.zip", recursive=True) if "lfvad" in os.path.basename(z).lower()]
+        for z in zips:
+            print("unzipping", z); subprocess.run(["unzip", "-q", "-o", z, "-d", f"{WORK}/prepared"], check=True)
+        DATA = find_prepared()
+    if not DATA:
+        show_tree()
+        raise FileNotFoundError(f"no folder with {[d + '/meta.json' for d in DATASETS]} under /kaggle/input. "
+                                "Attach the dataset (Add Input -> Datasets) or set PREPARED_DIR (tree printed above).")
     _need = []
     print("using prepared data at", DATA)
 else:
