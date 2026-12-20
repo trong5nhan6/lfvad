@@ -51,11 +51,18 @@ You need three datasets, each with frame-level test labels:
 
 ShanghaiTech training frames are subsampled ×2 (`--stc_train_stride 2`). Test frames are always kept at full rate.
 
+Some ShanghaiTech mirrors ship the weakly-supervised re-split (`SHANGHAI/SHANGHAI_TRAIN` 238 videos + `SHANGHAI/SHANGHAI_Test`
+199 videos). `tools/pack_shanghaitech.py` restores the standard split from the video names (`XX_YYY` = 330 normal training
+videos, `XX_YYYY` = 107 test videos, 40,791 frames) and writes it straight into the canonical layout.
+
 ## Running on Kaggle
 
 1. Push this repo to GitHub (public, or use a token in `GIT_URL`).
-2. Upload the archives to Google Drive and share them as *Anyone with the link*. Put the file IDs in the CONFIG cell (`DRIVE_FILES`).
-   You can also upload them as a private Kaggle Dataset, attach it, and set `DATA_SOURCE = "kaggle"`. This is more reliable for multi-GB files.
+2. Recommended: build the canonical data once (`lfvad.prepare` for Ped2/Avenue, `tools/pack_shanghaitech.py` for ShanghaiTech),
+   zip the `lfvad_data/` folder (`ped2/ avenue/ stc/`), upload it as a private Kaggle Dataset, attach it and keep
+   `DATA_SOURCE = "prepared"`. The notebook finds it under `/kaggle/input` and skips download and conversion.
+   Alternatives: raw archives on Google Drive (`DATA_SOURCE = "drive"`, file IDs in `DRIVE_FILES`) or attached as a Kaggle
+   Dataset (`DATA_SOURCE = "kaggle"`).
 3. Notebook 1: GPU T4 x2, Internet on, **Save & Run All**, about 6–9 h.
 4. Notebook 2: attach Notebook 1's output as input and set `NB1_OUTPUT`. Run all, about 3–5 h. The final tables and figures are written to `/kaggle/working/paper/`.
 

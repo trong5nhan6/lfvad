@@ -47,7 +47,7 @@ def norm(name: str) -> str:
 
 def has_images(d: str) -> bool:
     try:
-        return any(f.lower().endswith(IMG_EXTS) for f in os.listdir(d))
+        return any(f.lower().endswith(IMG_EXTS) and not f.startswith("._") for f in os.listdir(d))
     except OSError:
         return False
 
@@ -89,13 +89,13 @@ def list_sources(split_dir: str) -> list:
     for name in sorted(os.listdir(base)):
         p = os.path.join(base, name)
         if os.path.isdir(p) and not SKIP_DIR_PAT.search(name) and has_images(p):
-            frames = sorted(os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(IMG_EXTS))
+            frames = sorted(os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(IMG_EXTS) and not f.startswith("._"))
             out.append((name, "frames", frames))
     if out:
         return out
     for vdir in (base, os.path.join(split_dir, "videos")):
         if os.path.isdir(vdir):
-            vids = sorted(f for f in os.listdir(vdir) if f.lower().endswith(VID_EXTS))
+            vids = sorted(f for f in os.listdir(vdir) if f.lower().endswith(VID_EXTS) and not f.startswith("._"))
             if vids:
                 return [(os.path.splitext(f)[0], "video", os.path.join(vdir, f)) for f in vids]
     return []

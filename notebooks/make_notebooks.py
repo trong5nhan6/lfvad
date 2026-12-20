@@ -19,8 +19,13 @@ CONFIG = r'''
 GIT_URL    = "https://github.com/trong5nhan6/lfvad.git"   # repo containing the lfvad/ package
 GIT_BRANCH = "main"
 
-# Where the raw datasets come from: "drive" (Google Drive via gdown) or "kaggle" (attached Kaggle datasets)
-DATA_SOURCE = "drive"
+# Where the data comes from:
+#   "prepared" (recommended): attach the Kaggle dataset made from lfvad_data.zip (Add Input -> Datasets).
+#              It already holds ped2/ avenue/ stc/ in the canonical layout, so nothing is downloaded or converted.
+#   "drive"  : raw archives on Google Drive (gdown), converted in the notebook
+#   "kaggle" : raw archives attached as Kaggle datasets, converted in the notebook
+DATA_SOURCE = "prepared"
+PREPARED_DIR = ""         # "" = auto-detect the folder holding ped2/meta.json under /kaggle/input
 
 # Google Drive: share each archive as "Anyone with the link" and paste the FILE ID
 # (the part between /d/ and /view in the share link). zip, tar, tar.gz, tgz are supported.
@@ -65,10 +70,29 @@ except FileNotFoundError:
 '''
 
 DOWNLOAD = r'''
+DATASETS = ["ped2"] if SMOKE else ["ped2", "avenue", "stc"]
 RAW = f"{WORK}/raw"
 os.makedirs(RAW, exist_ok=True)
-_need = [d for d in (["ped2"] if SMOKE else ["ped2", "avenue", "stc"]) if not os.path.exists(f"{WORK}/data/{d}/meta.json")]
-print("datasets still to prepare:", _need)
+
+def find_prepared(root="/kaggle/input", max_depth=6):
+    """Folder containing <ds>/meta.json for every dataset in DATASETS (read-only Kaggle input is fine)."""
+    for cur, dirs, files in os.walk(root, followlinks=True):
+        if cur[len(root):].count(os.sep) >= max_depth:
+            dirs[:] = []
+        if all(os.path.exists(os.path.join(cur, d, "meta.json")) for d in DATASETS):
+            return cur
+    return None
+
+if DATA_SOURCE == "prepared":
+    DATA = PREPARED_DIR or find_prepared()
+    assert DATA, ("prepared data not found under /kaggle/input: attach the dataset made from lfvad_data.zip "
+                  "(Add Input -> Datasets) or set PREPARED_DIR")
+    _need = []
+    print("using prepared data at", DATA)
+else:
+    DATA = f"{WORK}/data"
+    _need = [d for d in DATASETS if not os.path.exists(f"{DATA}/{d}/meta.json")]
+    print("datasets still to prepare:", _need)
 
 def extract(path, dst):
     print("extracting", path)
@@ -106,13 +130,12 @@ if _need:
 '''
 
 PREPARE = r'''
-DATA = f"{WORK}/data"
-DATASETS = ["ped2"] if SMOKE else ["ped2", "avenue", "stc"]
-subprocess.run([sys.executable, "-m", "lfvad.prepare", "--raw", RAW, "--out", DATA, "--datasets", *DATASETS,
-                "--workers", "4"], check=True)
+if _need:
+    subprocess.run([sys.executable, "-m", "lfvad.prepare", "--raw", RAW, "--out", DATA, "--datasets", *_need,
+                    "--workers", "4"], check=True)
 for ds in DATASETS:
     print(ds, json.load(open(f"{DATA}/{ds}/meta.json")))
-if CLEAN_RAW:   # free scratch disk: the canonical copy in DATA is all that is needed from here on
+if CLEAN_RAW and DATA_SOURCE != "prepared":   # free scratch disk: only the canonical copy in DATA is needed now
     shutil.rmtree(f"{WORK}/archives", ignore_errors=True)
     if DATA_SOURCE == "drive":
         shutil.rmtree(RAW, ignore_errors=True)
