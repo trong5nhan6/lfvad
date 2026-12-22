@@ -3,6 +3,7 @@
     python -m lfvad.runner --suite latent --data_root D --feat_root F --out R --shard 0 --num_shards 2
     python -m lfvad.runner --suite pixel  --data_root D --cache_root C --out R --shard 1 --num_shards 2
     python -m lfvad.runner --suite latent ... --list          # print the job list only
+    python -m lfvad.runner --suite v2 --data_root D --feat_root F --cache_root C --out R --groups v2_main   # see adapt.py
 
 Outputs (per job):  R/results/<job>.json,  R/scores/<job>/<eval>.npz,  R/ckpt/<job>.pt (main jobs, seed 0)
 """
@@ -39,6 +40,9 @@ def job(method, feat, train, evals, group, seed=0, params=None, keep_map=False, 
 
 
 def build_suite(suite: str, data_root: str) -> list:
+    if suite == "v2":
+        from .adapt import build_v2
+        return build_v2(data_root, job)
     all_ds = [{"ds": d} for d in D.DATASETS]
     has_stc = os.path.isdir(os.path.join(data_root, "stc", "test"))
     stc_scenes = D.scenes(data_root, "stc", "test") if has_stc else []
@@ -180,7 +184,7 @@ def parse_override(items):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suite", choices=["latent", "pixel"], required=True)
+    ap.add_argument("--suite", choices=["latent", "pixel", "v2"], required=True)
     ap.add_argument("--data_root", required=True)
     ap.add_argument("--feat_root", default="")
     ap.add_argument("--cache_root", default="")
@@ -221,7 +225,11 @@ def main():
         print(f"[{a.shard}] job {k + 1}/{len(mine)} {j['group']} {j['id']}  (elapsed {time.time() - t_all:.0f}s)",
               flush=True)
         try:
-            res = run_job(ctx, j, override, log=lambda s: print(s, flush=True))
+            if j.get("v2"):
+                from .adapt import run_job_v2
+                res = run_job_v2(ctx, j, override, load_video_array, make_method, log=lambda s: print(s, flush=True))
+            else:
+                res = run_job(ctx, j, override, log=lambda s: print(s, flush=True))
         except Exception:
             traceback.print_exc()
             continue

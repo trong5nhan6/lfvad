@@ -14,7 +14,8 @@ import torch.nn.functional as F
 from .common import Prefetcher, WindowSampler, context_indices, cosine_lr, set_seed
 
 DEFAULTS = dict(context=4, d_model=256, depth=4, heads=4, dropout=0.1, steps=4000, batch=128,
-                lr=3e-4, wd=0.05, warmup=200, pool_to=None)
+                lr=3e-4, wd=0.05, warmup=200, pool_to=None,
+                center=False, adapt_steps=300, adapt_lr_mult=0.3)
 SCORE_VARIANTS = ("l2_max", "l2_mean", "l2_top10", "cos_max", "cos_mean", "cos_top10")
 
 
@@ -94,17 +95,28 @@ class LatentMethod:
         self.mu, self.sd = s.mean(0).to(dev), (s.std(0) + 1e-4).to(dev)
 
         self.model = LatentPredictor(Dm, N, C, p["d_model"], p["depth"], p["heads"], p["dropout"]).to(dev)
-        opt = torch.optim.AdamW(self.model.parameters(), lr=p["lr"], weight_decay=p["wd"])
+        return self._train(train_arrays, seed, p["steps"], p["lr"], p["warmup"], 1, log)
+
+    def _prep(self, x: torch.Tensor) -> torch.Tensor:
+        """Raw window [B, C+1, N0, D] -> normalised (and, with center=True, context-centred) window."""
+        x = (pool_grid(x, self.p["pool_to"]) - self.mu) / self.sd
+        if self.p["center"]:   # appearance-invariant variant: remove the per-patch mean of the context frames
+            x = x - x[:, : self.p["context"]].mean(1, keepdim=True)
+        return x
+
+    def _train(self, arrays, seed, steps, lr, warmup, dilation, log):
+        p, dev, C = self.p, self.device, self.p["context"]
+        opt = torch.optim.AdamW(self.model.parameters(), lr=lr, weight_decay=p["wd"])
         use_amp = dev.startswith("cuda")
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-        pf = Prefetcher(lambda k: (lambda smp=WindowSampler(train_arrays, C, seed * 100 + k): smp.sample(p["batch"])))
+        pf = Prefetcher(lambda k: (lambda smp=WindowSampler(arrays, C, seed * 100 + k, dilation):
+                                   smp.sample(p["batch"])))
         t0, run = time.time(), 0.0
         self.model.train()
-        for step in range(p["steps"]):
+        for step in range(steps):
             for g in opt.param_groups:
-                g["lr"] = cosine_lr(step, p["steps"], p["lr"], p["warmup"])
-            x = torch.from_numpy(pf.next()).to(dev, non_blocking=True).float()
-            x = (pool_grid(x, p["pool_to"]) - self.mu) / self.sd
+                g["lr"] = cosine_lr(step, steps, lr, warmup)
+            x = self._prep(torch.from_numpy(pf.next()).to(dev, non_blocking=True).float())
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 pred = self.model(x[:, :C])
             loss = F.mse_loss(pred.float(), x[:, C])
@@ -115,12 +127,25 @@ class LatentMethod:
             scaler.step(opt)
             scaler.update()
             run = 0.98 * run + 0.02 * loss.item() if step else loss.item()
-            if (step + 1) % min(500, max(1, p["steps"] // 8)) == 0 or step + 1 == p["steps"]:
-                log(f"    step {step + 1}/{p['steps']} loss {run:.4f} ({time.time() - t0:.0f}s)")
+            if (step + 1) % min(500, max(1, steps // 8)) == 0 or step + 1 == steps:
+                log(f"    step {step + 1}/{steps} loss {run:.4f} ({time.time() - t0:.0f}s)")
         pf.close()
         self.model.eval()
         return {"train_time_s": time.time() - t0, "final_loss": run,
                 "n_params": sum(q.numel() for q in self.model.parameters())}
+
+    # ------------------------------------------------------------ few-shot target adaptation
+    def snapshot(self):
+        return {k: v.detach().clone() for k, v in self.model.state_dict().items()}
+
+    def restore(self, snap):
+        self.model.load_state_dict(snap)
+
+    def adapt(self, arrays: list, seed: int, dilation: int = 1, log=print) -> dict:
+        """Fine-tune the source predictor on a few normal target videos (label-free)."""
+        p = self.p
+        steps = int(p["adapt_steps"])
+        return self._train(arrays, seed + 7, steps, p["lr"] * p["adapt_lr_mult"], max(1, steps // 10), dilation, log)
 
     # ------------------------------------------------------------ scoring
     @torch.no_grad()
@@ -133,8 +158,7 @@ class LatentMethod:
         for b0 in range(start, T, batch):
             idx = context_indices(T, C, stride, b0, min(T, b0 + batch))
             x = torch.from_numpy(np.asarray(arr[idx.ravel()])).to(dev).float()
-            x = x.view(idx.shape[0], C + 1, *x.shape[1:])
-            x = (pool_grid(x, p["pool_to"]) - self.mu) / self.sd
+            x = self._prep(x.view(idx.shape[0], C + 1, *x.shape[1:]))
             with torch.autocast("cuda", dtype=torch.float16, enabled=dev.startswith("cuda")):
                 pred = self.model(x[:, :C])
             l2, cos = frame_errors(pred, x[:, C])

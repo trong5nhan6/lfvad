@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 from .latent import pool_grid
 
-DEFAULTS = dict(bank_size=16384, pool_to=None)
+DEFAULTS = dict(bank_size=16384, pool_to=None, adapt_bank=8192)
 SCORE_VARIANTS = ("cos_max", "cos_mean", "cos_top10")
 
 
@@ -20,18 +20,33 @@ class KNNMethod:
 
     def fit(self, train_arrays: list, seed: int, log=print):
         t0 = time.time()
+        self.bank = self._bank(train_arrays, seed, self.p["bank_size"])
+        self.N = None
+        return {"train_time_s": time.time() - t0, "bank": int(len(self.bank)), "n_params": 0}
+
+    def _bank(self, train_arrays, seed, bank_size):
         rng = np.random.RandomState(seed)
         lens = np.array([len(a) for a in train_arrays])
-        n_frames = int(min(lens.sum(), max(64, self.p["bank_size"] // 8)))
+        n_frames = int(min(lens.sum(), max(64, bank_size // 8)))
         vid = rng.choice(len(train_arrays), size=n_frames, p=lens / lens.sum())
         frames = [np.asarray(train_arrays[v][rng.randint(len(train_arrays[v]))]) for v in vid]
         x = pool_grid(torch.from_numpy(np.stack(frames)).float(), self.p["pool_to"])
         x = x.reshape(-1, x.shape[-1])
-        if len(x) > self.p["bank_size"]:
-            x = x[torch.from_numpy(rng.choice(len(x), self.p["bank_size"], replace=False))]
-        self.bank = F.normalize(x, dim=-1).to(self.device).half()
-        self.N = None
-        return {"train_time_s": time.time() - t0, "bank": int(len(self.bank)), "n_params": 0}
+        if len(x) > bank_size:
+            x = x[torch.from_numpy(rng.choice(len(x), bank_size, replace=False))]
+        return F.normalize(x, dim=-1).to(self.device).half()
+
+    # few-shot target adaptation = add patches of the target's normal videos to the memory bank
+    def snapshot(self):
+        return self.bank
+
+    def restore(self, snap):
+        self.bank = snap
+
+    def adapt(self, arrays: list, seed: int, dilation: int = 1, log=print) -> dict:
+        t0 = time.time()
+        self.bank = torch.cat([self.bank, self._bank(arrays, seed + 7, self.p["adapt_bank"])])
+        return {"train_time_s": time.time() - t0, "bank": int(len(self.bank))}
 
     @torch.no_grad()
     def score_video(self, arr: np.ndarray, stride: int, keep_map: bool = False, batch: int = 256) -> dict:

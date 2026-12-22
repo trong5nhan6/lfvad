@@ -40,7 +40,8 @@ DRIVE_FOLDER_ID = ""      # alternative: one shared Drive folder holding all arc
 KAGGLE_INPUT_DIRS = ["/kaggle/input"]
 
 # Resume: folder with a previous run's output (attach the previous notebook version as input)
-RESUME_FROM = ""          # e.g. "/kaggle/input/nb1-output/out_latent"
+RESUME_FROM = "auto"      # "auto" = attached input folder named out_latent/out_pixel with results/ (from a previous run,
+                          # e.g. a dataset made from that run's output); "" = start fresh; or an explicit path
 
 STEPS = 4000              # training steps per model (lower, e.g. 2500, if short on GPU time)
 CLEAN_RAW = True          # delete downloaded archives / raw copies after conversion (saves ~20 GB)
@@ -75,6 +76,22 @@ RAW = f"{WORK}/raw"
 os.makedirs(RAW, exist_ok=True)
 
 _HEAVY = {"train", "test", "labels", "frames", "scores", "ckpt", "results", "logs", "feat", "cache", "figs", "repo"}
+
+def find_run_dir(name, root="/kaggle/input", max_depth=8):
+    """Attached folder called `name` (out_latent / out_pixel) holding results/*.json; the one with most results wins."""
+    best, n_best = "", 0
+    for cur, dirs, files in os.walk(root, followlinks=True):
+        if os.path.basename(cur) == name and os.path.isdir(os.path.join(cur, "results")):
+            n = len(glob.glob(os.path.join(cur, "results", "*.json")))
+            if n > n_best:
+                best, n_best = cur, n
+            dirs[:] = []
+            continue
+        depth = cur[len(root):].count(os.sep)
+        dirs[:] = [] if depth >= max_depth else [d for d in dirs if d not in _HEAVY or d == name]
+    if best:
+        print(f"found {name} with {n_best} finished jobs: {best}")
+    return best
 
 def is_prepared(d):
     return bool(d) and all(os.path.exists(os.path.join(d, ds, "meta.json")) for ds in DATASETS)
@@ -167,26 +184,50 @@ if CLEAN_RAW and DATA_SOURCE != "prepared":   # free scratch disk: only the cano
 '''
 
 PARALLEL = r'''
+try:   # number of visible GPUs (T4 x2 -> 2, P100 -> 1); works without importing torch here
+    N_GPU = len([l for l in subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.splitlines()
+                 if l.startswith("GPU")])
+except FileNotFoundError:
+    N_GPU = 0
+print("GPUs visible:", N_GPU, "" if N_GPU >= 2 else "-> commands meant for 2 GPUs run one after another on GPU 0")
+
 def run_parallel(cmds, logdir, poll=60):
-    """cmds: list of (gpu_id, [args]). Runs them concurrently, one process per GPU, and streams log tails."""
+    """cmds: list of (gpu_id, [args]). One process at a time per physical GPU, all GPUs busy in parallel.
+    With fewer GPUs than requested (e.g. a single P100), commands for GPU k run on GPU k % N_GPU in sequence."""
     os.makedirs(logdir, exist_ok=True)
-    procs = []
+    n = max(N_GPU, 1)
+    queues = {g: [] for g in range(n)}
     for k, (gpu, args) in enumerate(cmds):
-        log = open(f"{logdir}/proc{k}.log", "a")
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(gpu), "PYTHONUNBUFFERED": "1"}
-        procs.append((subprocess.Popen([sys.executable, "-m", *args], stdout=log, stderr=subprocess.STDOUT,
-                                       env=env, cwd=REPO), f"{logdir}/proc{k}.log"))
+        queues[gpu % n].append((k, args))
+    running, done = {}, []          # gpu -> (proc, logfile); done: (k, proc, logfile)
+
+    def launch(g):
+        k, args = queues[g].pop(0)
+        lf = f"{logdir}/proc{k}.log"
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": str(g), "PYTHONUNBUFFERED": "1"}
+        p = subprocess.Popen([sys.executable, "-m", *args], stdout=open(lf, "a"), stderr=subprocess.STDOUT,
+                             env=env, cwd=REPO)
+        running[g] = (k, p, lf)
+
+    for g in queues:
+        if queues[g]:
+            launch(g)
     t0 = time.time()
-    while any(p.poll() is None for p, _ in procs):
+    while running:
         time.sleep(poll)
         print(f"--- {(time.time()-t0)/60:.1f} min ---")
-        for p, lf in procs:
+        for g in list(running):
+            k, p, lf = running[g]
             lines = open(lf).read().splitlines()
-            print(f"[{os.path.basename(lf)} rc={p.poll()}]", *lines[-3:], sep="\n  ")
-    for p, lf in procs:
+            print(f"[gpu{g} {os.path.basename(lf)} rc={p.poll()}]", *lines[-3:], sep="\n  ")
+            if p.poll() is not None:
+                done.append(running.pop(g))
+                if queues[g]:
+                    launch(g)
+    for k, p, lf in sorted(done, key=lambda t: t[0]):
         if p.returncode != 0:
             print("FAILED:", lf); print(open(lf).read()[-3000:])
-    return [p.returncode for p, _ in procs]
+    return [p.returncode for k, p, lf in sorted(done, key=lambda t: t[0])]
 
 OVR = ["--override", "steps=60", "warmup=10", "batch=16"] if SMOKE else ["--override", f"steps={STEPS}"]
 '''
@@ -201,7 +242,7 @@ This notebook runs: DINOv2 feature extraction (plus 3 backbones for the ablation
 in-domain and cross-dataset, ShanghaiTech leave-one-scene-out, low-data, and ablations (context, size, grid, backbone).
 It also measures efficiency. Results go to `/kaggle/working/out_latent`.
 
-**Kaggle settings:** Accelerator **GPU T4 x2**, Internet **On**. To run all of it (about 6–9 h), use **Save Version → Save & Run All**.
+**Kaggle settings:** Accelerator **GPU T4 x2** (or **GPU P100** when T4 x2 is queued: the 2-GPU steps then run one after another, roughly 1.5–2× slower; if the 12 h limit is hit, make a dataset from the output (Output → ⋮ → New dataset), attach it and run again: `RESUME_FROM = "auto"` picks it up), Internet **On**. To run all of it (about 6–9 h on T4 x2), use **Save Version → Save & Run All**.
 Then attach the output to Notebook 2 for the final tables.
 """),
     code(CONFIG),
@@ -227,6 +268,8 @@ print("return codes", rc)
     code(r'''
 OUT = f"{OUTW}/out_latent"
 os.makedirs(OUT, exist_ok=True)
+if RESUME_FROM == "auto":
+    RESUME_FROM = find_run_dir("out_latent")
 if RESUME_FROM and os.path.exists(RESUME_FROM):
     shutil.copytree(RESUME_FROM, OUT, dirs_exist_ok=True); print("resumed from", RESUME_FROM)
 base = ["lfvad.runner", "--suite", "latent", "--data_root", DATA, "--feat_root", FEAT, "--out", OUT, *OVR]
@@ -269,7 +312,7 @@ in `/kaggle/working/paper`.
 
 **Kaggle settings:** GPU **T4 x2**, Internet **On**, **Save & Run All** (about 3–5 h).
 """),
-    code(CONFIG + '\n# Output folder of Notebook 1 (Add Input -> Notebook output), for the final merged report\nNB1_OUTPUT = ""   # e.g. "/kaggle/input/ami-nb1-latent/out_latent"\n'),
+    code(CONFIG + '\n# Output folder of Notebook 1 (Add Input -> Notebook output), for the final merged report\nNB1_OUTPUT = "auto"   # "auto" = attached input folder named out_latent; or an explicit path; "" = none\n'),
     code(SETUP),
     md("## 1. Data"),
     code(DOWNLOAD),
@@ -286,6 +329,8 @@ cache_pixels(DATA, CACHE, DATASETS, size=128)
     code(r'''
 OUT = f"{OUTW}/out_pixel"
 os.makedirs(OUT, exist_ok=True)
+if RESUME_FROM == "auto":
+    RESUME_FROM = find_run_dir("out_pixel")
 if RESUME_FROM and os.path.exists(RESUME_FROM):
     shutil.copytree(RESUME_FROM, OUT, dirs_exist_ok=True); print("resumed from", RESUME_FROM)
 base = ["lfvad.runner", "--suite", "pixel", "--data_root", DATA, "--cache_root", CACHE, "--out", OUT, *OVR]
@@ -302,6 +347,8 @@ print("return codes", rc, "| results:", len(glob.glob(f"{OUT}/results/*.json")))
     code(r'''
 subprocess.run([sys.executable, "-m", "lfvad.efficiency", "--methods", "unet", "ae",
                 "--out", f"{OUT}/efficiency_pixel.json"], check=True)
+if NB1_OUTPUT == "auto":
+    NB1_OUTPUT = find_run_dir("out_latent")
 runs = [OUT] + ([NB1_OUTPUT] if NB1_OUTPUT and os.path.exists(NB1_OUTPUT) else [])
 print("merging runs:", runs)
 PAPER = f"{OUTW}/paper"
@@ -317,6 +364,93 @@ for p in sorted(glob.glob(f"{PAPER}/figs/*.png")):
 '''),
 ]
 
+CONFIG_V2 = CONFIG.replace('STEPS = 4000 ', 'PART = 1                  # 1 = cross-dataset 3x3 (v2_main, ~5-6 h on T4 x2) | 2 = ShanghaiTech LOSO (v2_loso, ~3-4 h)\nSTEPS = 4000 ').replace(
+    'named out_latent/out_pixel with results/', 'named out_v2 with results/')
+
+NB3 = [
+    md("""
+# AMI 2027 — Notebook 3: closing the cross-scene gap with a few normal target clips (suite v2)
+
+Results of notebooks 1–2: latent forecasting of DINOv2 features collapses to chance level on unseen scenes, while the
+pixel U-Net transfers. The 8×8 error maps show why: on an unseen scene 60–70 % of the latent error variance is
+**static** (one fixed image location dominates), i.e. the score measures scene novelty, not event novelty.
+
+This notebook tests two fixes, for every method (latent, latent-centred, U-Net, kNN), with **k = 1, 3, 6 normal videos
+of the target scene and no labels**:
+
+1. **TNC — target-normal calibration** (training-free): per-patch error mean/std measured on the k normal clips;
+   test errors are z-scored per patch.
+2. **Few-shot adaptation**: the source model is fine-tuned for 300 steps on the same k clips (kNN: memory-bank extension),
+   then TNC. Plus a training-time change for the latent model: **context-centred features** (`center=True`).
+
+**Two runs:** set `PART = 1` (3×3 cross-dataset, v2_main) and `PART = 2` (ShanghaiTech leave-one-scene-out, v2_loso).
+Both can run at the same time (two notebook copies or two accounts). The report at the end merges every `out_v2`
+folder found under `/kaggle/input` (attach the other part's output as a dataset to get the full tables).
+
+**Kaggle settings:** GPU **T4 x2** (P100 also works, slower), Internet **On**, input dataset **lfvad_datasets**,
+**Save Version → Save & Run All**. Resumable: if a run stops, make a dataset from its output, attach it, run again.
+"""),
+    code(CONFIG_V2),
+    code(SETUP),
+    md("## 1. Data"),
+    code("DATASETS_PART = {1: ['ped2', 'avenue', 'stc'], 2: ['stc']}[PART]\n" + DOWNLOAD.replace(
+        'DATASETS = ["ped2"] if SMOKE else ["ped2", "avenue", "stc"]', 'DATASETS = ["ped2"] if SMOKE else DATASETS_PART')),
+    code(PREPARE),
+    code(PARALLEL + '\nOVR += ["adapt_steps=5"] if SMOKE else []\n'),
+    md("## 2. DINOv2-S features (ShanghaiTech train on GPU 0, everything else on GPU 1) and 128×128 pixel cache"),
+    code(r"""
+FEAT, CACHE = f"{WORK}/feat", f"{WORK}/cache"
+ext = ["lfvad.extract", "--data_root", DATA, "--feat_root", FEAT, "--backbone", "dinov2_s", "--batch", "128", "--workers", "4"]
+small = [d for d in DATASETS if d != "stc"]
+cmds = []
+if "stc" in DATASETS:
+    cmds += [(0, ext + ["--datasets", "stc", "--splits", "train"]), (1, ext + ["--datasets", "stc", "--splits", "test"])]
+if small:
+    cmds += [(1, ext + ["--datasets", *small])]
+rc = run_parallel(cmds, f"{OUTW}/logs/extract", poll=60)
+print("return codes", rc)
+from lfvad.pixel import cache_pixels
+cache_pixels(DATA, CACHE, DATASETS, size=128)
+!du -sh {FEAT}/* {CACHE}/*
+"""),
+    md("## 3. Experiments of this part (2 shards = 2 GPUs, resumable)"),
+    code(r"""
+OUT = f"{OUTW}/out_v2"
+os.makedirs(OUT, exist_ok=True)
+if RESUME_FROM == "auto":
+    RESUME_FROM = find_run_dir("out_v2")
+if RESUME_FROM and os.path.exists(RESUME_FROM):
+    shutil.copytree(RESUME_FROM, OUT, dirs_exist_ok=True); print("resumed from", RESUME_FROM)
+GROUP = {1: "v2_main", 2: "v2_loso"}[PART]
+base = ["lfvad.runner", "--suite", "v2", "--data_root", DATA, "--feat_root", FEAT, "--cache_root", CACHE,
+        "--out", OUT, "--groups", GROUP, *OVR]
+if SMOKE:
+    base += ["--datasets", "ped2"]
+subprocess.run([sys.executable, "-m", *base, "--list", "--num_shards", "2"])
+"""),
+    code(r"""
+rc = run_parallel([(0, base + ["--shard", "0", "--num_shards", "2"]),
+                   (1, base + ["--shard", "1", "--num_shards", "2"])], f"{OUTW}/logs/v2_part{PART}", poll=300)
+print("return codes", rc, "| results:", len(glob.glob(f"{OUT}/results/v2__*.json")))
+"""),
+    md("## 4. Report (this part + any other `out_v2` attached as input)"),
+    code(r"""
+for d in [p for p in glob.glob("/kaggle/input/**/out_v2", recursive=True) if os.path.isdir(f"{p}/results")]:
+    for f in glob.glob(f"{d}/results/v2__*.json"):
+        if not os.path.exists(f"{OUT}/results/{os.path.basename(f)}"):
+            shutil.copy(f, f"{OUT}/results/")
+PAPER = f"{OUTW}/paper_v2"
+subprocess.run([sys.executable, "-m", "lfvad.report_v2", "--runs", OUT, "--out", PAPER], check=True)
+from IPython.display import Markdown, display, Image
+display(Markdown(open(f"{PAPER}/tables_v2.md", encoding="utf-8").read()))
+for p in sorted(glob.glob(f"{PAPER}/figs/*.png")):
+    display(Image(p, width=700))
+"""),
+    code(r"""
+!cd {OUTW} && zip -qr out_v2_part{PART}.zip out_v2 paper_v2 logs && ls -lh out_v2_part{PART}.zip
+"""),
+]
+
 
 def save(cells, name):
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -330,3 +464,4 @@ def save(cells, name):
 if __name__ == "__main__":
     save(NB1, "01_latent_knn.ipynb")
     save(NB2, "02_pixel_baselines_and_report.ipynb")
+    save(NB3, "03_fewshot_adaptation_v2.ipynb")

@@ -69,6 +69,15 @@ videos, `XX_YYYY` = 107 test videos, 40,791 frames) and writes it straight into 
 Both notebooks are resumable: finished jobs are skipped. To continue after a timeout, attach the previous output and set `RESUME_FROM`.
 Set `SMOKE = True` first to check the pipeline in about 10 minutes.
 
+## Suite v2: few-shot target calibration / adaptation (Notebook 3)
+
+`notebooks/03_fewshot_adaptation_v2.ipynb`, run twice: `PART = 1` (3x3 cross-dataset, group `v2_main`, 30 jobs) and
+`PART = 2` (ShanghaiTech leave-one-scene-out, group `v2_loso`, 48 jobs). Both parts write `out_v2/`; the last cell merges
+every `out_v2` found under `/kaggle/input` and runs `python -m lfvad.report_v2`.
+For every method (latent, latent with `center=True`, U-Net, kNN) and k = 1, 3, 6 normal target videos (no labels):
+TNC (per-patch error z-scoring, training-free), few-shot adaptation (fine-tuning 300 steps; kNN: bank extension) and
+both. See `lfvad/adapt.py`. Offline diagnostics on the saved error maps of notebooks 1-2: `python -m lfvad.analysis`.
+
 ## Local test
 
 ```

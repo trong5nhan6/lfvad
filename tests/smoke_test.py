@@ -83,6 +83,10 @@ def main(work):
             "--shard", str(sh), "--num_shards", "2", *ov)
     run("lfvad.runner", "--suite", "pixel", "--data_root", data, "--cache_root", cache, "--out", out + "2",
         "--groups", "main", "loso", "lowdata", *ov, "base=8")
+    for sh in (0, 1):   # suite v2 (few-shot calibration / adaptation), both parts
+        run("lfvad.runner", "--suite", "v2", "--data_root", data, "--feat_root", feat, "--cache_root", cache,
+            "--out", out + "3", "--shard", str(sh), "--num_shards", "2", *ov, "adapt_steps=5")
+    run("lfvad.report_v2", "--runs", out + "3", "--out", os.path.join(work, "paper_v2"))
     run("lfvad.efficiency", "--methods", "latent", "knn", "--backbone", "debug", "--out", out + "1/efficiency_latent.json")
     run("lfvad.efficiency", "--methods", "unet", "ae", "--out", out + "2/efficiency_pixel.json")
     run("lfvad.report", "--runs", out + "1", out + "2", "--out", os.path.join(work, "paper"))

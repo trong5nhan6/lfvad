@@ -27,13 +27,14 @@ def cosine_lr(step: int, total: int, base: float, warmup: int) -> float:
 class WindowSampler:
     """Samples windows (i-C, ..., i-1, i) of consecutive array indices from a list of arrays."""
 
-    def __init__(self, arrays: list, context: int, seed: int):
-        self.arrays = [a for a in arrays if len(a) > context]
+    def __init__(self, arrays: list, context: int, seed: int, dilation: int = 1):
+        span = context * dilation
+        self.arrays = [a for a in arrays if len(a) > span]
         if not self.arrays:
             raise ValueError("no training video is longer than the temporal context")
-        n = np.array([len(a) - context for a in self.arrays], dtype=np.float64)
+        n = np.array([len(a) - span for a in self.arrays], dtype=np.float64)
         self.p = n / n.sum()
-        self.C = context
+        self.C, self.d, self.span = context, dilation, span
         self.rng = np.random.RandomState(seed)
 
     def sample(self, batch: int) -> np.ndarray:
@@ -42,8 +43,8 @@ class WindowSampler:
         out = []
         for v in vids:
             a = self.arrays[v]
-            i = self.rng.randint(self.C, len(a))
-            out.append(np.asarray(a[i - self.C: i + 1]))
+            i = self.rng.randint(self.span, len(a))
+            out.append(np.asarray(a[i - self.span: i + 1: self.d]))
         return np.stack(out)
 
 

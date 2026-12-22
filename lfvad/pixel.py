@@ -20,7 +20,8 @@ import torch.nn.functional as F
 from . import data as D
 from .common import Prefetcher, WindowSampler, context_indices, cosine_lr, set_seed
 
-DEFAULTS = dict(context=4, size=128, steps=6000, batch=16, lr=2e-4, warmup=200, base=32)
+DEFAULTS = dict(context=4, size=128, steps=6000, batch=16, lr=2e-4, warmup=200, base=32,
+                adapt_steps=300, adapt_lr_mult=0.3)
 SCORE_VARIANTS = ("psnr", "patch_max")
 
 
@@ -116,19 +117,24 @@ class PixelMethod:
         return self.model(x[:, 0]), x[:, 0]
 
     def fit(self, train_arrays: list, seed: int, log=print):
-        p, dev = self.p, self.device
+        p = self.p
         set_seed(seed)
-        self.model = self._build().to(dev)
-        opt = torch.optim.Adam(self.model.parameters(), lr=p["lr"])
+        self.model = self._build().to(self.device)
+        return self._train(train_arrays, seed, p["steps"], p["lr"], p["warmup"], 1, log)
+
+    def _train(self, arrays, seed, steps, lr, warmup, dilation, log):
+        p, dev = self.p, self.device
+        opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         use_amp = dev.startswith("cuda")
         scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
         C = p["context"]
-        pf = Prefetcher(lambda k: (lambda smp=WindowSampler(train_arrays, C, seed * 100 + k): smp.sample(p["batch"])))
+        pf = Prefetcher(lambda k: (lambda smp=WindowSampler(arrays, C, seed * 100 + k, dilation):
+                                   smp.sample(p["batch"])))
         t0, run = time.time(), 0.0
         self.model.train()
-        for step in range(p["steps"]):
+        for step in range(steps):
             for g in opt.param_groups:
-                g["lr"] = cosine_lr(step, p["steps"], p["lr"], p["warmup"])
+                g["lr"] = cosine_lr(step, steps, lr, warmup)
             x = to_tensor(pf.next(), dev)
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 pred, tgt = self._forward(x)
@@ -139,12 +145,23 @@ class PixelMethod:
             scaler.step(opt)
             scaler.update()
             run = 0.98 * run + 0.02 * loss.item() if step else loss.item()
-            if (step + 1) % min(500, max(1, p["steps"] // 8)) == 0 or step + 1 == p["steps"]:
-                log(f"    step {step + 1}/{p['steps']} loss {run:.4f} ({time.time() - t0:.0f}s)")
+            if (step + 1) % min(500, max(1, steps // 8)) == 0 or step + 1 == steps:
+                log(f"    step {step + 1}/{steps} loss {run:.4f} ({time.time() - t0:.0f}s)")
         pf.close()
         self.model.eval()
         return {"train_time_s": time.time() - t0, "final_loss": run,
                 "n_params": sum(q.numel() for q in self.model.parameters())}
+
+    def snapshot(self):
+        return {k: v.detach().clone() for k, v in self.model.state_dict().items()}
+
+    def restore(self, snap):
+        self.model.load_state_dict(snap)
+
+    def adapt(self, arrays: list, seed: int, dilation: int = 1, log=print) -> dict:
+        p = self.p
+        steps = int(p["adapt_steps"])
+        return self._train(arrays, seed + 7, steps, p["lr"] * p["adapt_lr_mult"], max(1, steps // 10), dilation, log)
 
     @torch.no_grad()
     def score_video(self, arr: np.ndarray, stride: int, keep_map: bool = False, batch: int = 64) -> dict:
