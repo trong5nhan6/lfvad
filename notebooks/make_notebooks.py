@@ -576,6 +576,65 @@ folder (same account) and the report of the second run covers everything. A disc
     code(COLAB_REPORT),
 ]
 
+CONFIG_V3 = CONFIG.replace('STEPS = 4000 ', 'PART = 1                  # 1 or 2: each run does half of suite v3 (4 shards: this part runs 2 of them, one per GPU)\nSTEPS = 4000 ').replace(
+    'named out_latent/out_pixel with results/', 'named out_v3 with results/')
+
+NB5 = [
+    md("""
+# AMI 2027 — Notebook 5 (Kaggle): suite v3 — fusion, calibration variants, feature-difference reference
+
+Same protocol as Notebook 3, plus saved per-frame scores / maps / calibration statistics (offline late fusion of the
+pixel U-Net with few-shot-adapted features, robust calibration variants) and a training-free **feature-difference**
+reference (what the context-centred forecaster reduces to). 60 jobs, split into 4 shards.
+
+**Two runs:** `PART = 1` (shards 0, 1) and `PART = 2` (shards 2, 3); they can run at the same time. Each needs about
+1 h of features + 1–1.5 h of jobs on T4 x2. The last cell merges every `out_v3` attached under `/kaggle/input`.
+
+**Kaggle settings:** GPU **T4 x2**, Internet **On**, input dataset **lfvad_datasets**, **Save Version → Save & Run All**.
+"""),
+    code(CONFIG_V3),
+    code(SETUP),
+    md("## 1. Data"),
+    code(DOWNLOAD),
+    code(PREPARE),
+    code(PARALLEL + '\nOVR += ["adapt_steps=5"] if SMOKE else []\n'),
+    md("## 2. DINOv2-S features (ShanghaiTech train on GPU 0, the rest on GPU 1) and pixel cache"),
+    code(next("".join(c["source"]) for c in NB3 if c["cell_type"] == "code" and "lfvad.extract" in "".join(c["source"]))),
+    md("## 3. Jobs of this part (resumable)"),
+    code(r"""
+OUT = f"{OUTW}/out_v3"
+os.makedirs(OUT, exist_ok=True)
+if RESUME_FROM == "auto":
+    RESUME_FROM = find_run_dir("out_v3")
+if RESUME_FROM and os.path.exists(RESUME_FROM):
+    shutil.copytree(RESUME_FROM, OUT, dirs_exist_ok=True); print("resumed from", RESUME_FROM)
+base = ["lfvad.runner", "--suite", "v3", "--data_root", DATA, "--feat_root", FEAT, "--cache_root", CACHE,
+        "--out", OUT, "--num_shards", "4", *OVR]
+if SMOKE:
+    base += ["--datasets", "ped2"]
+SH = [2 * (PART - 1), 2 * (PART - 1) + 1]
+for sh in SH:
+    subprocess.run([sys.executable, "-m", *base, "--shard", str(sh), "--list"])
+"""),
+    code(r"""
+rc = run_parallel([(0, base + ["--shard", str(SH[0])]), (1, base + ["--shard", str(SH[1])])],
+                  f"{OUTW}/logs/v3_part{PART}", poll=300)
+print("return codes", rc, "| results:", len(glob.glob(f"{OUT}/results/v3__*.json")))
+"""),
+    md("## 4. Report (this part + any other `out_v3` attached as input)"),
+    code(r"""
+for d in [p for p in glob.glob("/kaggle/input/**/out_v3", recursive=True) if os.path.isdir(f"{p}/results")]:
+    shutil.copytree(d, OUT, dirs_exist_ok=True)
+PAPER = f"{OUTW}/paper_v3"
+subprocess.run([sys.executable, "-m", "lfvad.report_v3", "--runs", OUT, "--out", PAPER], check=True)
+from IPython.display import Markdown, display
+display(Markdown(open(f"{PAPER}/tables_v3.md", encoding="utf-8").read()))
+"""),
+    code(r"""
+!cd {OUTW} && zip -qr out_v3_part{PART}.zip out_v3 paper_v3 logs && ls -lh out_v3_part{PART}.zip
+"""),
+]
+
 
 def save(cells, name):
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -591,3 +650,4 @@ if __name__ == "__main__":
     save(NB2, "02_pixel_baselines_and_report.ipynb")
     save(NB3, "03_fewshot_adaptation_v2.ipynb")
     save(NB4, "04_v3_colab.ipynb")
+    save(NB5, "05_v3_kaggle.ipynb")
