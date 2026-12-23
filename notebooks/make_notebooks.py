@@ -451,6 +451,131 @@ for p in sorted(glob.glob(f"{PAPER}/figs/*.png")):
 """),
 ]
 
+COLAB_CONFIG = r"""
+# ============================ CONFIG — edit this cell ============================
+PART = 1                     # 1 or 2: each run does half of suite v3 (round-robin, ~2.5 h of jobs + ~1 h features on a T4)
+GIT_URL = "https://github.com/trong5nhan6/lfvad.git"
+KAGGLE_DATASET = "ducduy2/lfvad-datasets"   # the prepared lfvad_data dataset on Kaggle
+# Kaggle credentials: Colab left bar -> key icon (Secrets) -> add KAGGLE_USERNAME and KAGGLE_KEY
+# (from kaggle.com -> Settings -> API -> Create New Token), and enable "Notebook access" for both.
+USE_DRIVE = True             # results on Google Drive: survive disconnects (re-run = resume) and both parts merge there
+DRIVE_DIR = "/content/drive/MyDrive/lfvad_v3"
+STEPS = 4000
+SMOKE = False                # True = only Ped2, few steps (pipeline check, ~10 min)
+# =================================================================================
+"""
+
+COLAB_SETUP = r"""
+import os, sys, subprocess, shutil, glob, json, time
+WORK = "/content/lfvad"; os.makedirs(WORK, exist_ok=True)
+REPO = f"{WORK}/repo"
+if os.path.exists(REPO):
+    subprocess.run(["git", "-C", REPO, "pull", "--ff-only"], check=True)
+else:
+    subprocess.run(["git", "clone", "--depth", "1", GIT_URL, REPO], check=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "timm>=0.9.16", "kaggle"], check=True)
+sys.path.insert(0, REPO); os.chdir(REPO)
+if USE_DRIVE:
+    from google.colab import drive
+    drive.mount("/content/drive")
+    OUT = f"{DRIVE_DIR}/out_v3"
+else:
+    OUT = f"{WORK}/out_v3"
+os.makedirs(OUT, exist_ok=True)
+subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv"])
+print("free disk:", shutil.disk_usage("/content").free // 10**9, "GB | results ->", OUT)
+"""
+
+COLAB_DATA = r"""
+DATASETS = ["ped2"] if SMOKE else ["ped2", "avenue", "stc"]
+def find_prepared(root):
+    for cur, dirs, files in os.walk(root):
+        if all(os.path.exists(os.path.join(cur, d, "meta.json")) for d in DATASETS):
+            return cur
+        dirs[:] = [d for d in dirs if d not in ("train", "test", "labels")]
+DATA = find_prepared(f"{WORK}/data") if os.path.isdir(f"{WORK}/data") else None
+if not DATA:
+    from google.colab import userdata
+    os.environ["KAGGLE_USERNAME"] = userdata.get("KAGGLE_USERNAME")
+    os.environ["KAGGLE_KEY"] = userdata.get("KAGGLE_KEY")
+    os.makedirs(f"{WORK}/dl", exist_ok=True)
+    t0 = time.time()
+    subprocess.run(["kaggle", "datasets", "download", "-d", KAGGLE_DATASET, "-p", f"{WORK}/dl"], check=True)
+    for z in glob.glob(f"{WORK}/dl/*.zip"):
+        subprocess.run(["unzip", "-q", "-o", z, "-d", f"{WORK}/data"], check=True); os.remove(z)
+    for z in glob.glob(f"{WORK}/data/**/*lfvad*.zip", recursive=True):   # zip inside the dataset
+        subprocess.run(["unzip", "-q", "-o", z, "-d", f"{WORK}/data"], check=True); os.remove(z)
+    DATA = find_prepared(f"{WORK}/data")
+    print(f"downloaded in {time.time()-t0:.0f}s")
+assert DATA, "prepared data not found after download"
+print("DATA =", DATA)
+for ds in DATASETS:
+    print(ds, json.load(open(f"{DATA}/{ds}/meta.json")))
+"""
+
+COLAB_FEAT = r"""
+FEAT, CACHE = f"{WORK}/feat", f"{WORK}/cache"
+env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+subprocess.run([sys.executable, "-m", "lfvad.extract", "--data_root", DATA, "--feat_root", FEAT, "--backbone", "dinov2_s",
+                "--datasets", *DATASETS, "--batch", "128", "--workers", "2"], check=True, env=env)
+from lfvad.pixel import cache_pixels
+cache_pixels(DATA, CACHE, DATASETS, size=128)
+!du -sh {FEAT}/* {CACHE}/*
+"""
+
+COLAB_RUN = r"""
+OVR = ["--override", "steps=60", "warmup=10", "batch=16", "adapt_steps=5"] if SMOKE else ["--override", f"steps={STEPS}"]
+cmd = [sys.executable, "-m", "lfvad.runner", "--suite", "v3", "--data_root", DATA, "--feat_root", FEAT,
+       "--cache_root", CACHE, "--out", OUT, "--shard", str(PART - 1), "--num_shards", "2", *OVR]
+if SMOKE:
+    cmd += ["--datasets", "ped2"]
+subprocess.run(cmd + ["--list"])
+log = f"{OUT}/log_part{PART}.txt"
+with open(log, "a") as f:
+    p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+while p.poll() is None:            # progress every 5 min (finished jobs are skipped on a re-run)
+    time.sleep(300)
+    print(time.strftime("%H:%M"), "|", len(glob.glob(f"{OUT}/results/v3__*.json")), "results |",
+          open(log).read().splitlines()[-1][:160])
+print("exit code", p.returncode, "|", len(glob.glob(f"{OUT}/results/v3__*.json")), "results")
+"""
+
+COLAB_REPORT = r"""
+PAPER = f"{os.path.dirname(OUT)}/paper_v3"
+subprocess.run([sys.executable, "-m", "lfvad.report_v3", "--runs", OUT, "--out", PAPER], check=True)
+from IPython.display import Markdown, display
+display(Markdown(open(f"{PAPER}/tables_v3.md", encoding="utf-8").read()))
+!cd {os.path.dirname(OUT)} && zip -qr /content/out_v3_part{PART}.zip out_v3 paper_v3 && ls -lh /content/out_v3_part{PART}.zip
+from google.colab import files
+files.download(f"/content/out_v3_part{PART}.zip")
+"""
+
+NB4 = [
+    md("""
+# AMI 2027 — Notebook 4 (Google Colab): suite v3 — fusion, calibration variants, feature-difference reference
+
+Same protocol as Notebook 3, plus saved per-frame scores / maps / calibration statistics, so that late fusion
+(pixel U-Net + few-shot-adapted features) and robust calibration variants are computed offline, and a training-free
+**feature-difference** reference (what the context-centred forecaster reduces to).
+
+**Two runs:** `PART = 1` and `PART = 2` (each half of the 60 jobs). Run them in two Colab sessions (two Google accounts
+run in parallel; with one account run them one after another). With `USE_DRIVE = True` both write into the same Drive
+folder (same account) and the report of the second run covers everything. A disconnected run resumes when re-run.
+
+**Before running:** Runtime → Change runtime type → **T4 GPU**; add the Kaggle secrets (see CONFIG); Runtime → Run all.
+"""),
+    code(COLAB_CONFIG),
+    code(COLAB_SETUP),
+    md("## 1. Data (prepared lfvad_data from Kaggle, ~8 GB)"),
+    code(COLAB_DATA),
+    md("## 2. DINOv2-S features and pixel cache (~1 h on a T4)"),
+    code(COLAB_FEAT),
+    md("## 3. Jobs of this part (resumable)"),
+    code(COLAB_RUN),
+    md("## 4. Report (all v3 results present in the output folder) and download"),
+    code(COLAB_REPORT),
+]
+
 
 def save(cells, name):
     nb = {"cells": cells, "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
@@ -465,3 +590,4 @@ if __name__ == "__main__":
     save(NB1, "01_latent_knn.ipynb")
     save(NB2, "02_pixel_baselines_and_report.ipynb")
     save(NB3, "03_fewshot_adaptation_v2.ipynb")
+    save(NB4, "04_v3_colab.ipynb")

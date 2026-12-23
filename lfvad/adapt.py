@@ -26,7 +26,7 @@ from . import data as D
 from .metrics import frame_auc, per_scene_auc
 
 KS = (1, 3, 6)                  # number of normal target videos (STC: per scene; every test scene has >= 6)
-DEFAULT_VARIANT = {"latent": "l2_max", "knn": "cos_max", "unet": "psnr", "ae": "psnr"}
+DEFAULT_VARIANT = {"latent": "l2_max", "knn": "cos_max", "unet": "psnr", "ae": "psnr", "featdiff": "l2_max"}
 
 
 def build_v2(data_root: str, job) -> list:
@@ -47,6 +47,31 @@ def build_v2(data_root: str, job) -> list:
     for j in jobs:
         j["id"] = "v2__" + j["id"]
         j["v2"] = True
+    return jobs
+
+
+def build_v3(data_root: str, job) -> list:
+    """v3: same protocol as v2 plus saved per-frame scores / maps / calibration statistics (offline fusion and
+    calibration variants) and the training-free feature-difference reference. Latent-centred is not repeated."""
+    import os
+    has_stc = os.path.isdir(os.path.join(data_root, "stc", "test"))
+    stc_scenes = D.scenes(data_root, "stc", "test") if has_stc else []
+    all_ds = [{"ds": d} for d in D.DATASETS]
+    jobs = []
+    main = [("latent", "dinov2_s_g8", (0, 1, 2)), ("unet", "pix128", (0, 1, 2)), ("knn", "dinov2_s_g8", (0,)),
+            ("featdiff", "dinov2_s_g8", (0,))]
+    for m, feat, seeds in main:
+        for s in seeds:
+            for tr in D.DATASETS:
+                jobs.append(job(m, feat, {"ds": tr}, all_ds, "v3_main", s))
+    for sc in stc_scenes:
+        for m, feat in (("unet", "pix128"), ("knn", "dinov2_s_g8"), ("featdiff", "dinov2_s_g8")):
+            jobs.append(job(m, feat, {"ds": "stc", "exclude_scene": sc}, [{"ds": "stc", "scene": sc}], "v3_loso", 0,
+                            tags={"scene": sc}))
+    for j in jobs:
+        j["id"] = "v3__" + j["id"]
+        j["v2"] = True
+        j["save"] = True
     return jobs
 
 
@@ -131,12 +156,29 @@ def run_job_v2(ctx, j: dict, override: dict, load_video_array, make_method, log=
             return {v: st[D.scene_of(ds, v)] for v in tvids}
 
         out = {"variant": variant, "test_stride": test_stride, "k_avail": {g: len(pool[g]) for g in groups}}
+        blob = {}
+
+        def keep(tag, scores, maps, stats):
+            if not j.get("save"):
+                return
+            for v in tvids:
+                blob[f"{v}::{tag}::score"] = np.asarray(scores[v], np.float32)
+                blob[f"{v}::{tag}::map"] = np.asarray(maps[v], np.float16)
+            for k, st in stats.items():
+                for g in groups:
+                    v0 = next(v for v in tvids if D.scene_of(ds, v) == g)
+                    blob[f"{g}::{tag}::k{k}::mu"] = st[v0][0].astype(np.float32)
+                    blob[f"{g}::{tag}::k{k}::sd"] = st[v0][1].astype(np.float32)
+
         sc, mp = score_test()
         out["zs"] = aucs(sc, labels, ds)
         out["zs_map"] = aucs(map_max(mp), labels, ds)
         out["tnc"] = {}
+        zst = {}
         for k in KS:
-            out["tnc"][str(k)] = aucs(tnc_scores(mp, calib_stats(k)), labels, ds)
+            zst[k] = calib_stats(k)
+            out["tnc"][str(k)] = aucs(tnc_scores(mp, zst[k]), labels, ds)
+        keep("zs", sc, mp, zst)
         cross = ds != tr["ds"] or bool(ev.get("scene"))
         if cross:
             out["adapt"], out["adapt_tnc"], out["adapt_s"] = {}, {}, {}
@@ -147,11 +189,21 @@ def run_job_v2(ctx, j: dict, override: dict, load_video_array, make_method, log=
                 m.adapt(ad_arr, seed, dilation=a_step, log=lambda s: None)
                 out["adapt_s"][str(k)] = time.time() - a0
                 sc2, mp2 = score_test()
+                st2 = calib_stats(k)
                 out["adapt"][str(k)] = aucs(sc2, labels, ds)
-                out["adapt_tnc"][str(k)] = aucs(tnc_scores(mp2, calib_stats(k)), labels, ds)
+                out["adapt_tnc"][str(k)] = aucs(tnc_scores(mp2, st2), labels, ds)
+                if k == KS[-1]:
+                    keep(f"ad{k}", sc2, mp2, {k: st2})
             m.restore(snap)
         out["eval_s"] = time.time() - te0
         name = ds + (f"@{ev['scene']}" if ev.get("scene") else "")
+        if blob:
+            import os
+            for v in tvids:
+                blob[f"{v}::label"] = labels[v]
+            sdir = os.path.join(ctx.out, "scores", j["id"])
+            os.makedirs(sdir, exist_ok=True)
+            np.savez_compressed(os.path.join(sdir, name + ".npz"), **blob)
         res["evals_out"][name] = out
         best = max(out["tnc"].values(), key=lambda r: r["auc"]["micro"])["auc"]["micro"]
         msg = f"  eval {name}: zero-shot {out['zs']['auc']['micro']:.4f}  TNC(best k) {best:.4f}"

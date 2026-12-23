@@ -43,6 +43,9 @@ def build_suite(suite: str, data_root: str) -> list:
     if suite == "v2":
         from .adapt import build_v2
         return build_v2(data_root, job)
+    if suite == "v3":
+        from .adapt import build_v3
+        return build_v3(data_root, job)
     all_ds = [{"ds": d} for d in D.DATASETS]
     has_stc = os.path.isdir(os.path.join(data_root, "stc", "test"))
     stc_scenes = D.scenes(data_root, "stc", "test") if has_stc else []
@@ -98,7 +101,7 @@ class Ctx:
 
 
 def load_video_array(ctx: Ctx, method: str, feat: str, ds: str, split: str, vid: str):
-    if method in ("latent", "knn"):
+    if method in ("latent", "knn", "featdiff"):
         return D.load_array(D.feat_path(ctx.feat_root, feat, ds, split, vid))
     size = int(feat.replace("pix", ""))
     from .pixel import cache_path
@@ -109,6 +112,9 @@ def make_method(method: str, params: dict, device: str):
     if method == "latent":
         from .latent import LatentMethod
         return LatentMethod(params, device)
+    if method == "featdiff":
+        from .latent import FeatDiffMethod
+        return FeatDiffMethod(params, device)
     if method == "knn":
         from .knn import KNNMethod
         return KNNMethod(params, device)
@@ -184,7 +190,7 @@ def parse_override(items):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--suite", choices=["latent", "pixel", "v2"], required=True)
+    ap.add_argument("--suite", choices=["latent", "pixel", "v2", "v3"], required=True)
     ap.add_argument("--data_root", required=True)
     ap.add_argument("--feat_root", default="")
     ap.add_argument("--cache_root", default="")

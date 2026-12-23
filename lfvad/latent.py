@@ -172,3 +172,49 @@ class LatentMethod:
 
     def state(self) -> dict:
         return {"params": self.p, "model": self.model.state_dict(), "mu": self.mu.cpu(), "sd": self.sd.cpu()}
+
+
+class FeatDiffMethod(LatentMethod):
+    """Training-free reference: 'forecast' = mean of the context features (no model). Error = distance of frame t
+    to the mean of its C context frames in normalised feature space, i.e. a feature-space motion detector.
+    It is what the context-centred forecaster reduces to if it predicts zero deviation."""
+
+    def fit(self, train_arrays: list, seed: int, log=print):
+        p, dev = self.p, self.device
+        t0 = time.time()
+        rng = np.random.RandomState(seed)
+        sample = []
+        for a in train_arrays:
+            idx = np.sort(rng.choice(len(a), size=min(len(a), 64), replace=False))
+            sample.append(np.asarray(a[idx]))
+        s = pool_grid(torch.from_numpy(np.concatenate(sample)).float(), p["pool_to"])
+        s = s.reshape(-1, s.shape[-1])
+        self.mu, self.sd = s.mean(0).to(dev), (s.std(0) + 1e-4).to(dev)
+        self.model = _ZeroPredictor(int(np.asarray(train_arrays[0][:1]).shape[-2]) if not p["pool_to"]
+                                    else p["pool_to"] ** 2, p["context"])
+        return {"train_time_s": time.time() - t0, "final_loss": float("nan"), "n_params": 0}
+
+    def _prep(self, x):
+        x = (pool_grid(x, self.p["pool_to"]) - self.mu) / self.sd
+        return x - x[:, : self.p["context"]].mean(1, keepdim=True)
+
+    def snapshot(self):
+        return None
+
+    def restore(self, snap):
+        pass
+
+    def adapt(self, arrays, seed, dilation=1, log=print):
+        return {"train_time_s": 0.0}
+
+
+class _ZeroPredictor(nn.Module):
+    def __init__(self, n, context):
+        super().__init__()
+        self.N, self.C = n, context
+
+    def forward(self, ctx):
+        return torch.zeros_like(ctx[:, 0])
+
+    def parameters(self, recurse=True):
+        return iter(())
